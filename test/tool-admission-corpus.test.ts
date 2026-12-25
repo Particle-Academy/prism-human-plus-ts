@@ -45,10 +45,13 @@ function decide(entry: CorpusCase): Decision {
   const tool = new ToolDefinition(entry.tool.name, entry.tool.description, schema);
   const digest = tool.digest();
 
-  const pins: Record<string, string> = {};
-  for (const [name, pin] of Object.entries(entry.policy.pins ?? {})) {
-    pins[name] = pin === '@digest' ? digest : pin;
-  }
+  // Not by assignment: that loses the pin of a tool named `__proto__`.
+  const pins = Object.fromEntries(
+    Object.entries(entry.policy.pins ?? {}).map(([name, pin]) => [
+      name,
+      pin === '@digest' ? digest : pin,
+    ]),
+  );
 
   const policy =
     entry.policy.mode === 'undeclared'
@@ -83,7 +86,7 @@ const caseOf = (id: string): CorpusCase => corpus.cases.find((entry) => entry.id
 
 describe('the cross-language tool-admission corpus', () => {
   it('is the whole suite, not a subset someone trimmed to green', () => {
-    expect(corpus.cases).toHaveLength(45);
+    expect(corpus.cases).toHaveLength(100);
   });
 
   it.each(corpus.cases)('$id decides the way the corpus recorded ($title)', (entry) => {
@@ -132,11 +135,13 @@ describe('the cross-language tool-admission corpus', () => {
     }
   });
 
-  it('still admits the names that merely LOOK like a reserved verb', () => {
+  it('still admits a longer word that holds deny', () => {
     // The other half of a reservation, and the half a fix like this can break.
     // Normalising only ever reserves MORE names, so these prove it did not
-    // over-reach: `confirmation_status` and `preconfirm` stay callable.
-    for (const id of ['adm-0009', 'adm-0010']) {
+    // over-reach: `denylist` and `APIDenylist` stay callable. A name that
+    // holds `confirm`, `accept` or `approve` needs its exact name in the allowlist
+    // (adm-0009, adm-0069, adm-0070).
+    for (const id of ['adm-0044', 'adm-0067']) {
       const entry = caseOf(id);
 
       expect(decide(entry).admitted, id).toBe(true);
@@ -194,11 +199,12 @@ describe('the cross-language tool-admission corpus', () => {
   });
 
   it('agrees with the reference on the pin, the allowlist and every clean name', () => {
-    // Everything except the two digest rows still registered (G-34, G-35).
+    // Everything except the two digest rows still registered (G-34, G-35) and
+    // adm-0082: only this port refuses `__proto__` without a pin, on purpose.
     // Asserted as a set so a NEW divergence has somewhere to fail rather than
     // disappearing into a row that was already red — and so that closing either
     // one turns this red rather than leaving a stale exemption behind.
-    const known = new Set(['adm-0016', 'adm-0018']);
+    const known = new Set(['adm-0016', 'adm-0018', 'adm-0082']);
     const unexpected = corpus.cases
       .filter((entry) => !entry.agrees && !known.has(entry.id))
       .map((entry) => entry.id);

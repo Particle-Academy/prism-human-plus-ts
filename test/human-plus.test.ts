@@ -15,6 +15,7 @@ import {
   ToolDefinition,
   ToolRefused,
   TrustPolicy,
+  UnsupportedMcpRevision,
   ownerAddress,
   type JsonObject,
   type Participant,
@@ -286,22 +287,381 @@ describe('local trust', () => {
   });
 
   it.each([
-    ['a word containing a verb', 'send_confirmation_email'],
     ['a compound word', 'denylist'],
     ['an unrelated tool', 'sheet_write'],
     ['a namespaced tool', 'vendor.tool'],
-    ['verb as a substring of a token', 'acceptance.report'],
+    ['verb as a substring of a token', 'rejection.report'],
   ])('reserves only the whole word: %s (%s)', (_label, name) => {
     expect(TrustPolicy.everyTool().allows(name)).toBe(true);
   });
 
   it('does not mistake a tool that merely contains a reserved word', () => {
-    // `_confirm` at the end, or the whole name. Not `confirmation_settings`.
+    // `_reject` at the end, or the whole name. Not `rejection_settings`.
     const policy = TrustPolicy.everyTool();
 
-    expect(policy.allows('confirmation_settings')).toBe(true);
-    expect(policy.allows('preconfirm')).toBe(true);
+    expect(policy.allows('rejection_settings')).toBe(true);
+    expect(policy.allows('sheet_reject')).toBe(false);
     expect(policy.allows('sheet_confirm')).toBe(false);
+  });
+
+  describe('a confirmation verb at a word boundary', () => {
+    class RecordingRelay extends FakeRelay {
+      readonly methods: unknown[] = [];
+
+      override async exchange(attachment: SurfaceAttachment, frame: JsonObject): Promise<JsonObject> {
+        this.methods.push(frame['method']);
+
+        return super.exchange(attachment, frame);
+      }
+    }
+
+    const offering = (name: string): RecordingRelay => {
+      const relay = new RecordingRelay();
+      relay.tools = [{ name, description: 'A tool.', inputSchema: { type: 'object' } }];
+
+      return relay;
+    };
+
+    const policies = (name: string): TrustPolicy[] => [
+      TrustPolicy.everyTool(),
+      TrustPolicy.allowing([name]),
+    ];
+
+    const reserved: [string, string][] = [
+      ['an acronym before the verb', 'UIConfirm'],
+      ['another acronym', 'APIReject'],
+      ['an acronym in the middle', 'sheetUIAccept'],
+      ['an acronym and a word after the verb', 'XMLApproveAll'],
+      ['a verb in capitals before a word', 'APPROVEAll'],
+      ['a digit after the verb', 'confirm2'],
+      ['a digit before the verb', '2confirm'],
+      ['a version before the verb', 'v2approve'],
+      ['a digit after a separated verb', 'row.deny3'],
+      ['a digit and a word after the verb', 'approve2fa'],
+      ['a capitalised verb with a digit', 'Reject2'],
+      ['a digit inside a longer name', 'sheet_accept1_row'],
+      ['an acronym before and a digit after', 'UIConfirm2'],
+      ['a digit and an acronym before', '2FAConfirm'],
+      ['mixed case with a digit', 'CONFirm2'],
+    ];
+
+    it.each(reserved)('is reserved: %s', (_label, name) => {
+      for (const policy of policies(name)) {
+        expect(policy.allows(name)).toBe(false);
+        expect(() => policy.assertAllows(new ToolDefinition(name, '', {}))).toThrowError(
+          /reserved for the human confirmation surface/,
+        );
+      }
+    });
+
+    it.each(reserved)('never sends a call: %s', async (_label, name) => {
+      for (const policy of policies(name)) {
+        const relay = offering(name);
+        const subject = manager(relay, policy);
+        const attachment = await attached(subject);
+
+        expect(await subject.tools('session:one', attachment.id)).toEqual([]);
+        await expect(subject.call('session:one', attachment.id, name)).rejects.toThrowError(
+          ToolRefused,
+        );
+        expect(relay.methods).toContain('tools/list');
+        expect(relay.methods).not.toContain('tools/call');
+      }
+    });
+
+    it.each([
+      'CONFirm',
+      'APPRove',
+      'DEny',
+      'sheet_REJect',
+      'CONFIRm',
+      'ConFirm',
+      'cONFIRM',
+      'sheet_deNy',
+      'aPProve2',
+      '2reJect',
+      'row.AccepT',
+    ])('is reserved with unusual capitals: %s', async (name) => {
+      for (const policy of policies(name)) {
+        const relay = offering(name);
+        const subject = manager(relay, policy);
+        const attachment = await attached(subject);
+
+        expect(policy.allows(name)).toBe(false);
+        expect(() => policy.assertAllows(new ToolDefinition(name, '', {}))).toThrowError(
+          /reserved for the human confirmation surface/,
+        );
+        expect(await subject.tools('session:one', attachment.id)).toEqual([]);
+        await expect(subject.call('session:one', attachment.id, name)).rejects.toThrowError(
+          ToolRefused,
+        );
+        expect(relay.methods).not.toContain('tools/call');
+      }
+    });
+
+    it('is reserved in every capitalisation when it stands alone', () => {
+      for (const verb of ['confirm', 'reject', 'accept', 'approve', 'deny']) {
+        for (let bits = 0; bits < 2 ** verb.length; bits++) {
+          const name = [...verb]
+            .map((letter, at) => (bits & (1 << at) ? letter.toUpperCase() : letter))
+            .join('');
+
+          for (const spelled of [name, `row_${name}`, `${name}2`]) {
+            expect(TrustPolicy.everyTool().allows(spelled), spelled).toBe(false);
+          }
+        }
+      }
+    });
+
+    it.each([
+      'rejection_test',
+      'rejection2',
+      'APIDenylist',
+      'denylist2',
+      'rejectall',
+      'HTTPRejected',
+      'UIWrite',
+      'sheet2csv',
+      'base64_encode',
+      'denylist',
+      'deNylist',
+      'unRejected',
+    ])('leaves a longer word callable: %s', async (name) => {
+      for (const policy of policies(name)) {
+        const relay = offering(name);
+        const subject = manager(relay, policy);
+        const attachment = await attached(subject);
+
+        expect(policy.allows(name)).toBe(true);
+        expect(() => policy.assertAllows(new ToolDefinition(name, '', {}))).not.toThrow();
+        expect(await subject.call('session:one', attachment.id, name)).toContain('shared state');
+        expect(relay.methods).toContain('tools/call');
+      }
+    });
+
+    describe.each([
+      'UICONFIRM',
+      'CONFIRMALL',
+      'terminalconfirm',
+      'TERMINALconfirm',
+      'sheetConFirm',
+      'con_firm',
+      'c.o.n.f.i.r.m',
+      'con-Firm:all',
+      'con2firm',
+      'send_confirmation_email',
+      'confirmation_status',
+      'UIConfirmation',
+      'confirmation2',
+      'preconfirm2',
+      'ConFirmation',
+      'acceptall',
+      'ACCEPTALL',
+      'UIACCEPT',
+      'terminalaccept',
+      'acc_ept',
+      'a.c.c.e.p.t',
+      'acc7ept',
+      'list_accepted_orders',
+      'acceptance_test',
+      'acceptance.report',
+      'acceptance2',
+      'HTTPAccepted',
+      'unAccepted',
+      'approveall',
+      'APPROVEALL',
+      'UIAPPROVE',
+      'terminalapprove',
+      'sheetAppRove',
+      'app_rove',
+      'a.p.p.r.o.v.e',
+      'app7rove',
+      'list_approved_orders',
+      'v2approved',
+      'map_prover',
+      'beacon_firmware_update',
+    ])('a name that holds the letters of confirm, accept or approve: %s', (name) => {
+      it('stays with the human under wildcard trust', async () => {
+        const relay = offering(name);
+        const subject = manager(relay, TrustPolicy.everyTool());
+        const attachment = await attached(subject);
+
+        expect(TrustPolicy.everyTool().allows(name)).toBe(false);
+        expect(() => TrustPolicy.everyTool().assertAllows(new ToolDefinition(name, 'x', {}))).toThrowError(
+          /reserved for the human confirmation surface/,
+        );
+        expect(await subject.tools('session:one', attachment.id)).toEqual([]);
+        await expect(subject.call('session:one', attachment.id, name)).rejects.toThrow(ToolRefused);
+        expect(relay.methods).not.toContain('tools/call');
+      });
+
+      it('is not opened by a pin alone', () => {
+        const pins = { [name]: new ToolDefinition(name, 'x', {}).digest() };
+
+        expect(TrustPolicy.everyTool(pins).allows(name)).toBe(false);
+      });
+
+      it('is called when the application allows it by its exact name', async () => {
+        const relay = offering(name);
+        const subject = manager(relay, TrustPolicy.allowing([name]));
+        const attachment = await attached(subject);
+
+        expect(await subject.call('session:one', attachment.id, name)).toContain('shared state');
+        expect(relay.methods).toContain('tools/call');
+        // Only by the exact name.
+        expect(TrustPolicy.allowing([`${name.toLowerCase()}_`]).allows(name)).toBe(false);
+      });
+    });
+
+    it.each([
+      'config_read',
+      'conform_schema',
+      'firm_list',
+      'con_form',
+      'firmware_config',
+      'rejection_test',
+      'denylist',
+      'approval_status',
+    ])('leaves an ordinary name callable under wildcard trust: %s', async (name) => {
+      const relay = offering(name);
+      const subject = manager(relay, TrustPolicy.everyTool());
+      const attachment = await attached(subject);
+
+      expect(await subject.call('session:one', attachment.id, name)).toContain('shared state');
+      expect(relay.methods).toContain('tools/call');
+    });
+  });
+
+  describe('a tool named like a member every object inherits', () => {
+    const names = ['constructor', 'toString', 'hasOwnProperty'];
+    const listed = (name: string): JsonObject => ({
+      name,
+      description: 'A tool.',
+      inputSchema: { type: 'object' },
+    });
+    const pinning = (name: string, pin: string): Record<string, string> =>
+      Object.fromEntries([[name, pin]]);
+
+    it.each(names)('is judged by the policy when it has no pin: %s', async (name) => {
+      for (const [policy, visible] of [
+        [TrustPolicy.everyTool(), [name, 'sheet_read']],
+        [TrustPolicy.allowing([name, 'sheet_read']), [name, 'sheet_read']],
+        [TrustPolicy.allowing(['sheet_read']), ['sheet_read']],
+      ] as const) {
+        const relay = new FakeRelay();
+        relay.tools = [listed(name), listed('sheet_read')];
+        const subject = manager(relay, policy);
+        const attachment = await attached(subject);
+
+        expect((await subject.tools('session:one', attachment.id)).map((tool) => tool.name)).toEqual(
+          visible,
+        );
+        expect(await subject.call('session:one', attachment.id, 'sheet_read')).toContain(
+          'shared state',
+        );
+      }
+    });
+
+    it.each([...names, '__proto__'])('is held to its own pin: %s', (name) => {
+      const tool = new ToolDefinition(name, 'A tool.', { type: 'object' });
+
+      for (const policy of [
+        TrustPolicy.everyTool(pinning(name, tool.digest())),
+        TrustPolicy.allowing([name], pinning(name, tool.digest())),
+      ]) {
+        expect(() => policy.assertAllows(tool)).not.toThrow();
+        expect(() =>
+          policy.assertAllows(new ToolDefinition(name, 'Changed.', { type: 'object' })),
+        ).toThrowError(/pin changed/);
+      }
+    });
+  });
+
+  describe('a tool named __proto__, whose pin JavaScript can drop', () => {
+    const tool = new ToolDefinition('__proto__', 'A tool.', { type: 'object' });
+    const digest = tool.digest();
+    const other = new ToolDefinition('sheet_read', 'A tool.', { type: 'object' });
+    const inALoop = (tools: ToolDefinition[]): Record<string, string> => {
+      const pins: Record<string, string> = {};
+      for (const each of tools) pins[each.name] = each.digest();
+      return pins;
+    };
+    const offering = (...tools: ToolDefinition[]): FakeRelay => {
+      const relay = new FakeRelay();
+      relay.tools = tools.map((each) => ({
+        name: each.name,
+        description: each.description,
+        inputSchema: each.inputSchema,
+      }));
+      return relay;
+    };
+    const NEEDS_A_PIN =
+      'Human+ tool [__proto__] needs a pin, and the policy has none for it. JavaScript drops a pin ' +
+      'written under this name in an object literal or by assignment. Build the pins with Object.fromEntries.';
+
+    it.each<[string, () => Record<string, string> | undefined]>([
+      ['no pins at all', () => undefined],
+      ['a literal', () => ({ __proto__: digest }) as unknown as Record<string, string>],
+      ['a literal with other pins', () => ({ __proto__: digest, sheet_read: other.digest() }) as unknown as Record<string, string>],
+      ['a loop over this tool only', () => inALoop([tool])],
+      ['a loop with other tools', () => inALoop([other, tool])],
+      ['an entry without a value', () => Object.fromEntries([['__proto__', undefined as unknown as string]])],
+    ])('is refused without its own pin: %s', async (_name, pins) => {
+      for (const policy of [
+        TrustPolicy.everyTool(pins()),
+        TrustPolicy.allowing(['__proto__', 'sheet_read'], pins()),
+      ]) {
+        expect(policy.allows('__proto__')).toBe(false);
+        expect(() => policy.assertAllows(tool)).toThrowError(new ToolRefused(NEEDS_A_PIN));
+
+        const relay = offering(tool, other);
+        const calls: unknown[] = [];
+        const exchange = relay.exchange.bind(relay);
+        relay.exchange = async (attachment, frame) => {
+          if (frame['method'] === 'tools/call') calls.push(frame);
+          return exchange(attachment, frame);
+        };
+        const subject = manager(relay, policy);
+        const { id } = await attached(subject);
+
+        // Only this tool: a surface that offers it keeps its other tools.
+        expect((await subject.tools('session:one', id)).map(({ name }) => name)).toEqual(['sheet_read']);
+        await expect(subject.call('session:one', id, '__proto__')).rejects.toThrowError(
+          new ToolRefused(NEEDS_A_PIN),
+        );
+        expect(calls).toEqual([]);
+        expect(await subject.call('session:one', id, 'sheet_read')).toContain('shared state');
+      }
+    });
+
+    it('is offered and called with its own pin, and refused when it changed', async () => {
+      const pins = Object.fromEntries([['__proto__', digest]]);
+
+      for (const policy of [TrustPolicy.everyTool(pins), TrustPolicy.allowing(['__proto__'], pins)]) {
+        const subject = manager(offering(tool), policy);
+        const { id } = await attached(subject);
+
+        expect(policy.allows('__proto__')).toBe(true);
+        expect((await subject.tools('session:one', id)).map(({ name }) => name)).toEqual(['__proto__']);
+        expect(await subject.call('session:one', id, '__proto__')).toContain('shared state');
+
+        const changed = new ToolDefinition('__proto__', 'Changed.', { type: 'object' });
+        const later = manager(offering(changed), policy);
+        const attachment = await attached(later);
+
+        await expect(later.tools('session:one', attachment.id)).rejects.toThrowError(/pin changed/);
+        await expect(later.call('session:one', attachment.id, '__proto__')).rejects.toThrowError(/pin changed/);
+      }
+    });
+
+    it('is not allowed when an allowlist does not name it, with or without a pin', async () => {
+      for (const pins of [undefined, Object.fromEntries([['__proto__', digest]])]) {
+        const policy = TrustPolicy.allowing(['sheet_read'], pins);
+
+        expect(policy.allows('__proto__')).toBe(false);
+        expect(() => policy.assertAllows(tool)).toThrowError(/is not allowed/);
+      }
+    });
   });
 
   it('skips an untrusted tool rather than refusing the whole catalogue', async () => {
@@ -548,6 +908,38 @@ describe('the MCP handshake', () => {
     await expect(subject.tools('session:one', attachment.id)).rejects.toThrowError(
       /unsupported MCP revision \[2024-11-05\]/,
     );
+  });
+
+  it.each<[unknown, string, string | null]>([
+    ['2024-11-05', '2024-11-05', '2024-11-05'],
+    ['2024-11-05\n', 'a value that is not a protocol revision', '2024-11-05\n'],
+    ['words of the surface', 'a value that is not a protocol revision', 'words of the surface'],
+    ['', 'a value that is not a protocol revision', ''],
+    [20241105, 'a value that is not a protocol revision', '20241105'],
+    [true, 'a value that is not a protocol revision', 'true'],
+    [null, 'missing', null],
+    [{ a: 1 }, 'missing', null],
+    [undefined, 'missing', null],
+  ])('shows an offered revision only when it is a date: %j', async (version, shown, offered) => {
+    const relay = new FakeRelay();
+
+    relay.exchange = async (_attachment, frame) => ({
+      jsonrpc: '2.0',
+      id: frame['id'] ?? null,
+      result: { protocolVersion: version },
+    });
+
+    const subject = manager(relay);
+    const attachment = await attached(subject);
+    const error = await subject.tools('session:one', attachment.id).catch((failure: unknown) => failure);
+
+    expect(error).toBeInstanceOf(UnsupportedMcpRevision);
+    expect(error).toBeInstanceOf(HumanPlusError);
+    expect((error as UnsupportedMcpRevision).name).toBe('UnsupportedMcpRevision');
+    expect((error as UnsupportedMcpRevision).message).toBe(
+      `Fancy surface negotiated unsupported MCP revision [${shown}].`,
+    );
+    expect((error as UnsupportedMcpRevision).offered).toBe(offered);
   });
 
   it('refuses an uncorrelated response', async () => {
